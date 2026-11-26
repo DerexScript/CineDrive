@@ -11,6 +11,12 @@ services:
     volumes:
       - app_data:/app/data
       - subtitle_cache:/app/data/subtitle_cache
+      - type: bind
+        source: "${CINEDRIVE_MEDIA_PATH:?Set CINEDRIVE_MEDIA_PATH in the production .env}"
+        target: /media
+        read_only: false
+        bind:
+          create_host_path: false
     expose:
       - "3000"
     networks:

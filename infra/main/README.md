@@ -127,13 +127,24 @@ again in the browser.
 
 ### Make a VPS media folder visible to CineDrive
 
-The current Compose configuration mounts the database and subtitle cache, but
-does not yet mount a host folder containing media. Before adding a local media
-library in CineDrive, add a read-only bind mount for the actual VPS media
-directory to the `server` service (for example, container path `/media`), then
-use that container path as the library folder. The VPS directory needs read and
-traverse permissions for the container's `node` user. Choose and confirm the
-host directory before editing Compose; this is separate from the HTTPS change.
+The production Compose file bind-mounts the host directory in
+`CINEDRIVE_MEDIA_PATH` at `/media` in the `server` container. Set that variable
+in the VPS-only `.env` to the absolute media path on that server; keep the real
+path out of this public example. The configured directory must already exist:
+Compose will not create it if it is missing.
+
+In CineDrive, use `/media` as the local library path to scan its contents
+recursively, or use a subdirectory such as `/media/Movies` or `/media/Series`
+for separate libraries. The container needs read and traverse access. This
+mount is writable so CineDrive can save generated `.lrc` lyric sidecars next
+to local music files. The `node` user also needs write permission for that
+feature. Since the server can write anywhere under a writable mount, use a
+dedicated media directory. To protect originals, set `read_only: true` on this
+mount; local `.lrc` sidecar saving will then be unavailable.
+
+After setting the variable in the VPS `.env` and copying the updated Compose
+file, validate and recreate the server service. Do not change or recreate the
+existing `app_data` volume; it continues to hold the SQLite database.
 
 ## Confirm the VPS before setup
 
