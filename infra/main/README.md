@@ -1,9 +1,8 @@
 # CineDrive production deployment
 
-These files define the CineDrive fork's main-to-production flow. The VPS is
-prepared for its first application deployment; this directory is the versioned
-reconstruction copy. Keep VPS-specific secrets and the real server IP out of
-this checkout.
+These files define the CineDrive fork's main-to-production flow. The VPS has a
+running CineDrive deployment; this directory is its versioned infrastructure
+copy. Keep VPS-specific secrets and the real server IP out of this checkout.
 
 ## What runs on a push to main
 
@@ -15,7 +14,7 @@ this checkout.
 - When the value is exactly `true`, the workflow builds and publishes the
   server and web images as immutable production-SHA40 tags, then sends that
   commit SHA through the restricted SSH command. The VPS deploy script updates
-  the Compose services and verifies local and public health endpoints; it
+  the Compose services and checks the local app and Nginx HTTPS origin; it
   restores the previous images if a later deployment fails.
 - With `DEPLOY_ENABLED=false`, only the small switch job runs; no image build,
   publish, or VPS connection occurs.
@@ -29,27 +28,121 @@ this checkout.
 GitHub Actions has been enabled for this fork. Workflow files cannot change
 that repository setting.
 
-## HTTP access for personal use
+## Domain, Cloudflare DNS and HTTPS
 
-This setup intentionally serves the app over HTTP on the selected public port
-for personal use. The production cookie remains Secure by default; set
-SESSION_COOKIE_SECURE=false in the VPS .env to allow browser sessions over
-HTTP. The deployment example includes this setting. This does not switch
-NODE_ENV out of production. HTTP does not encrypt login or session traffic, so
-use this only for the personal access setup you requested. If HTTPS is added
-later, set SESSION_COOKIE_SECURE=true.
+The versioned Nginx file and deploy script use `cine.example.com` as a public
+placeholder. Replace it with the real hostname only in the VPS copies; do not
+put the real domain or VPS address in this repository. Nginx will listen on
+ports 80 and 443 while the Compose web service stays bound to
+`127.0.0.1:18082`.
 
-The existing app.db retains the Google Drive connection when the same
-TOKEN_ENCRYPTION_KEY is used. A fresh Google authorization is not part of the
-normal deployment path.
+The HTTP vhost includes `/etc/nginx/snippets/cloudflare-realip.conf`. That
+snippet is already installed on the VPS and is intentionally not part of this
+repository. It must trust Cloudflare's published address ranges and use
+`CF-Connecting-IP` as configured on the server. The include restores the
+visitor IP in Nginx; it does not change Cloudflare's policy for serving video
+through its proxy. Cloudflare's current Free, Pro, and Business plans restrict
+delivering video bits through its CDN without an eligible paid service. This
+applies whether media comes from Google Drive or the VPS disk. Review
+[Cloudflare's video delivery policy](https://developers.cloudflare.com/fundamentals/reference/policies-compliances/delivering-videos-with-cloudflare/)
+for the plan and traffic path you intend to use.
+
+Create a proxied DNS record for the application hostname and make sure it
+resolves through Cloudflare to the VPS. Ensure any AAAA record resolves to
+working VPS IPv6 with matching Nginx listeners and firewall rules; otherwise
+remove it. Open inbound TCP 80 and 443 in the VPS/provider firewall, keeping
+the SSH rule. Port 80 is needed for HTTP-01 validation and certificate
+renewals. After the domain works on HTTPS, remove the old public 52794 firewall
+rule if it is no longer needed.
+
+### Install the HTTP vhost and issue the certificate
+
+For an initial setup or recovery, back up the active Nginx site first. Copy the
+local HTTP template to `/etc/nginx/sites-available/cine.example.com`, replacing
+the example hostname in both the destination path and file with the real
+application hostname. Keep the Cloudflare include in the server block.
+
+Enable the site if it is not already enabled, validate it, then reload Nginx:
+
+    if [ ! -e /etc/nginx/sites-enabled/cine.example.com ]; then ln -s /etc/nginx/sites-available/cine.example.com /etc/nginx/sites-enabled/cine.example.com; fi
+    nginx -t && systemctl reload nginx
+
+Install Debian's Nginx Certbot plugin and let it obtain the certificate and
+install the HTTPS configuration. Replace the example hostname in this command
+with the real application hostname:
+
+    apt update
+    apt install certbot python3-certbot-nginx
+    certbot --nginx --redirect -d cine.example.com
+
+Certbot prompts for an email and agreement. The Nginx plugin obtains the
+certificate and modifies the active Nginx configuration to serve HTTPS and
+redirect HTTP. No separate ACME bootstrap site or `certbot certonly` step is
+needed. Back up the Nginx config first; Certbot edits it in place. Once issued,
+set Cloudflare's SSL/TLS encryption mode to **Full (strict)**. Keep port 80
+available for HTTP-01 renewals. Confirm the renewal timer and test it:
+
+    systemctl enable --now certbot.timer
+    systemctl list-timers certbot.timer
+    certbot renew --dry-run
+
+Certbot's changes live in the VPS copy. Do not overwrite that copy with the
+HTTP-only repository template afterward unless you intend to run Certbot and
+restore HTTPS configuration again.
+
+### Update the deploy script and production environment
+
+The deploy script also contains the `cine.example.com` placeholder. Replace it
+with the real application hostname in the VPS copy at
+`/usr/local/sbin/deploy-cinedrive-production`, then preserve its ownership and
+mode (`root:root`, `0750`). Its origin HTTPS health check validates the
+certificate and SNI locally, so it must use the real hostname and a valid
+certificate. The versioned copy remains generic.
+
+### Update the production environment
+
+In the existing VPS `.env`, change only the public URL, cookie, and CORS values.
+Keep the database and existing secrets unchanged. The application currently
+requires the Google OAuth environment variables to be present at startup even
+when you do not use the Drive integration, so leave their existing values as
+they are; no Google Console callback change is needed for this migration:
+
+    SESSION_COOKIE_SECURE=true
+    APP_URL=https://cine.example.com
+    API_URL=https://cine.example.com/api
+    PUBLIC_URL=https://cine.example.com
+    CORS_ORIGIN=https://cine.example.com
+
+Recreate only the server service to load the changed environment:
+
+    cd /opt/apps/cinedrive-production
+    docker compose --env-file .env -f compose.yaml up -d --no-deps --force-recreate server
+
+Then verify `/health`, `/api/ready`, login, and playback of media stored on the
+VPS through `https://cine.example.com` after configuring its local media folder
+(replace the example hostname with the real one).
+No database migration is needed. Keep the existing `app.db` and
+`TOKEN_ENCRYPTION_KEY`; the hostname change may require signing in to CineDrive
+again in the browser.
+
+### Make a VPS media folder visible to CineDrive
+
+The current Compose configuration mounts the database and subtitle cache, but
+does not yet mount a host folder containing media. Before adding a local media
+library in CineDrive, add a read-only bind mount for the actual VPS media
+directory to the `server` service (for example, container path `/media`), then
+use that container path as the library folder. The VPS directory needs read and
+traverse permissions for the container's `node` user. Choose and confirm the
+host directory before editing Compose; this is separate from the HTTPS change.
 
 ## Confirm the VPS before setup
 
 On 2026-11-10, the VPS was confirmed as Debian 13 (Trixie), architecture
 `amd64`, with Docker Compose v5.3.1. The image workflow's `linux/amd64`
 platform matches. Docker is already running. Nginx 1.26.3-3+deb13u10 was
-installed from `trixie-security` on 2026-11-10; the CineDrive site is enabled
-and Nginx is listening on port 52794. The
+installed from `trixie-security` on 2026-11-10. It initially served the app on
+legacy port 52794; the later domain setup moved public access to ports 80 and
+443. The
 `deploy` account exists (uid 1003); its `.ssh` directory and `authorized_keys`
 have modes 700 and 600. The dedicated Ed25519 key is in `authorized_keys` with
 the forced deployment-gate command. The deploy scripts and sudoers entry are
@@ -60,24 +153,24 @@ Recheck before changing the server:
 
 On 2026-11-10, both shell scripts passed `bash -n`, the sudoers file passed
 `visudo -cf`, and the production Compose file passed `docker compose config
---quiet` on the VPS. The Nginx virtual host has the server IP set, and
-`nginx -t` succeeded after enabling this virtual host in `sites-enabled`.
-The default site is disabled. Nginx is running; the upstream app will return
-502 until its first deployment starts.
+--quiet` on the VPS. At that time Nginx served the app on legacy port 52794 and
+`nginx -t` succeeded with the IP-based virtual host. The default site is
+disabled. Since then, the domain vhost passed `nginx -t`, the Certbot timer was
+scheduled, and `certbot renew --dry-run` succeeded for the application
+hostname.
 
 The local SQLite backup `cinedrive-20261110T193532Z.db` passed the backup
 integrity check. It was transferred to `/root/app.db.backup` and imported into
 the new `cinedrive_app_data` volume. The source and imported database hashes
-matched; the database is owned by `node:node` with mode 0640. Keep both backups
-until the first image deployment, migrations, and health checks succeed. No
-CineDrive application containers are running yet.
+matched; the database is owned by `node:node` with mode 0640. The app data
+volume is live; retain the backups and do not recreate or reseed the volume.
 
 The Compose file treats `cinedrive_app_data` as external because it was created
 and seeded before the first deployment; Compose will use it without managing
 its lifecycle.
 
-You reported copying the updated `infra/main/compose.yaml` to the VPS. Before
-the first deployment, validate the copied file there and confirm the existing
+You reported copying the updated `infra/main/compose.yaml` to the VPS. When
+recovering or replacing that file, validate it there and confirm the existing
 database volume remains external:
 
     cd /opt/apps/cinedrive-production
@@ -92,9 +185,8 @@ database volume remains external:
     sudo nginx -v
 
 The architecture check returned `amd64`, so no image-platform change is
-needed. Port 52794 is the confirmed public web port; it is separate from the
-SSH port, which will be entered directly in the GitHub Environment when that
-step is reached.
+needed. Public web access now uses ports 80 and 443; 52794 was the legacy port.
+The SSH port is separate from all web ports.
 
 ## Install Nginx and Docker
 
@@ -136,42 +228,44 @@ control. Debian's Nginx package is maintained in the Debian security repository.
 
 ## Copy the proposed files to the VPS
 
-Transfer each local file through the file-transfer client into its destination
-on the VPS. Use an administrator session with access to the system directories.
-If a destination directory is missing, create it in that client. Do not upload
-the local README. Leave `<SERVER_IP>` placeholders unchanged in this checkout;
-replace them only in the VPS copies during the later configuration step.
+For initial setup or recovery, transfer each local file through the
+file-transfer client into its destination on the VPS. Use an administrator
+session with access to the system directories. If a destination directory is
+missing, create it in that client. Do not upload the local README. Keep
+`<SERVER_IP>` only in SSH configuration; the website uses the public hostname.
 
 | Local file | VPS destination |
 | --- | --- |
 | `infra/main/cinedrive-production-deploy` | `/etc/sudoers.d/cinedrive-production-deploy` |
 | `infra/main/scripts/deploy-cinedrive-production` | `/usr/local/sbin/deploy-cinedrive-production` |
 | `infra/main/scripts/cinedrive-production-deploy-gate` | `/usr/local/sbin/cinedrive-production-deploy-gate` |
-| `infra/main/nginx/cinedrive` | `/etc/nginx/sites-available/cinedrive` |
+| `infra/main/nginx/cinedrive` | `/etc/nginx/sites-available/cine.example.com` |
 | `infra/main/compose.yaml` | `/opt/apps/cinedrive-production/compose.yaml` |
-| `infra/main/.env.example` | `/opt/apps/cinedrive-production/.env` |
+| `infra/main/.env.example` | Use only as a template when no production `.env` exists |
 
 Do not overwrite an existing `.env`. If it already exists, stop and preserve
 its values. The local `.env.example` is only a template; its placeholders must
 be replaced on the VPS. After the files and destination directory are present,
 run these ownership and permission corrections as root:
 
-    chown root:root /etc/sudoers.d/cinedrive-production-deploy /usr/local/sbin/deploy-cinedrive-production /usr/local/sbin/cinedrive-production-deploy-gate /etc/nginx/sites-available/cinedrive /opt/apps/cinedrive-production /opt/apps/cinedrive-production/compose.yaml /opt/apps/cinedrive-production/.env
+    chown root:root /etc/sudoers.d/cinedrive-production-deploy /usr/local/sbin/deploy-cinedrive-production /usr/local/sbin/cinedrive-production-deploy-gate /etc/nginx/sites-available/cine.example.com /opt/apps/cinedrive-production /opt/apps/cinedrive-production/compose.yaml /opt/apps/cinedrive-production/.env
     chmod 0440 /etc/sudoers.d/cinedrive-production-deploy
     chmod 0750 /usr/local/sbin/deploy-cinedrive-production
     chmod 0755 /usr/local/sbin/cinedrive-production-deploy-gate
-    chmod 0644 /etc/nginx/sites-available/cinedrive /opt/apps/cinedrive-production/compose.yaml
+    chmod 0644 /etc/nginx/sites-available/cine.example.com /opt/apps/cinedrive-production/compose.yaml
     chmod 0700 /opt/apps/cinedrive-production
     chmod 0600 /opt/apps/cinedrive-production/.env
 
-The SSH port is separate from public web port 52794. The local deployment key
+The SSH port is separate from web ports 80 and 443. The local deployment key
 has already been generated and its public key added to `deploy`'s
 `authorized_keys`; do not copy the private key to the VPS.
 
-The VPS `.env`, deploy script, and Nginx virtual host have been configured with
-the real server IP. The root-only GHCR login also succeeded; its Docker auth
-config is stored under `/opt/apps/cinedrive-production/docker-auth`. Leave
-`<SERVER_IP>` in local templates unchanged.
+The VPS `.env`, deploy script, and active Nginx vhost have been updated for
+HTTPS. Keep the real hostname and secrets on the VPS; the versioned examples
+use `cine.example.com`. Preserve the existing `.env` and app database. The
+root-only GHCR login succeeded; its Docker auth config is stored under
+`/opt/apps/cinedrive-production/docker-auth`. Keep `<SERVER_IP>` only in SSH
+configuration.
 
 ## Prepare the application directory and database
 
@@ -189,14 +283,16 @@ known_hosts line for GitHub. Use the SSH port confirmed on this server:
 
 Compare the fingerprint through a trusted channel before saving that line as
 VPS_SSH_KNOWN_HOSTS. The SSH port must be reachable from GitHub-hosted runners;
-it is separate from the public web port 52794.
+it is separate from web ports 80 and 443.
 
 The Compose file and `.env` are copied directly to their final paths per the
 previous section. If `.env` already exists, preserve it. Fill its required
-values on the VPS; do not commit or send it. Keep the same `SESSION_SECRET`,
-`TOKEN_ENCRYPTION_KEY`, Google client ID, and Google client secret as the local
-deployment. In particular, `TOKEN_ENCRYPTION_KEY` must match the key that
-encrypted the Google tokens in `app.db`.
+values on the VPS; do not commit or send it. Keep the same `SESSION_SECRET` and
+`TOKEN_ENCRYPTION_KEY` as the existing deployment. The Google OAuth variables
+are still required by the current application environment schema even if the
+Drive integration is unused, so retain their current values without changing
+Google Console settings. `TOKEN_ENCRYPTION_KEY` must remain stable for any
+encrypted tokens already stored in `app.db`.
 
 Back up the local SQLite database with the project's `pnpm db:backup` command
 before transferring it through SFTP. On this VPS, the backup was copied to
@@ -223,14 +319,14 @@ byte. The helper container is removed on exit; the named volume remains:
 
 The database import is already complete on this VPS; do not rerun the command
 there. The server image applies pending Prisma migrations at startup. Rolling
-back an image does not reverse a database migration, so retain the local and
-VPS backups until the first deployment and health checks succeed.
+back an image does not reverse a database migration, so keep the local and VPS
+backups and create a fresh backup before deploying any schema migration.
 
-## Prepare GHCR and enable Nginx before the first app deployment
+## GHCR and Nginx status
 
-The Compose and Nginx files are already copied to their final paths per the
-file-transfer table. Log in to GHCR on the VPS using a separate read-only token
-with `packages:read`; do not use the GitHub Actions token here:
+The GHCR login is complete; do not repeat it during normal deployments. For a
+fresh or restored VPS, use a separate read-only token with `packages:read`, not
+the GitHub Actions token:
 
     sudo install -d -m 700 -o root -g root /opt/apps/cinedrive-production/docker-auth
     read -r -s -p "GHCR read token: " GHCR_TOKEN
@@ -239,20 +335,13 @@ with `packages:read`; do not use the GitHub Actions token here:
     sudo chown root:root /opt/apps/cinedrive-production/docker-auth/config.json
     sudo chmod 600 /opt/apps/cinedrive-production/docker-auth/config.json
 
-Enable the copied Nginx site before the first deployment. The deploy script
-checks both the local web endpoint and the public endpoint on port 52794; that
-public check requires Nginx to be running. It is expected to return 502 until
-the first app deployment starts. Keep Debian's default site disabled and test
-the loaded configuration before starting Nginx:
-
-    if [ ! -e /etc/nginx/sites-enabled/cinedrive ]; then sudo ln -s /etc/nginx/sites-available/cinedrive /etc/nginx/sites-enabled/cinedrive; fi
-    if [ -L /etc/nginx/sites-enabled/default ]; then sudo unlink /etc/nginx/sites-enabled/default; fi
-    sudo nginx -t
-    sudo systemctl enable --now nginx
-
-The public listener is `<SERVER_IP>:52794`. The Compose web port is bound only
-to `127.0.0.1:18082`; ports 18080 and 18081 are already occupied on this VPS
-and remain untouched. The server itself has no host-published port.
+Nginx is enabled and serves the application through HTTP/HTTPS on ports 80 and
+443. You confirmed `nginx -t` succeeds and Certbot's renewal dry-run passes.
+The active vhost is Certbot-managed; do not overwrite it with the repository's
+HTTP-only template after certificate setup. The deploy script checks the local
+app endpoint and the local HTTPS origin, without routing through Cloudflare.
+The Compose web port remains bound only to `127.0.0.1:18082`; the server itself
+has no host-published port.
 
 ## Install the restricted deploy command
 
@@ -276,7 +365,7 @@ image publication and VPS access. The environment also contains these secrets:
 - VPS_SSH_DEPLOY_KEY: the dedicated private key; never commit it.
 - VPS_SSH_KNOWN_HOSTS: the host key checked against the VPS fingerprint.
 - VPS_SSH_HOST: <SERVER_IP>.
-- VPS_SSH_PORT: the SSH port, confirmed on the VPS; this is not 52794.
+- VPS_SSH_PORT: the SSH port, confirmed on the VPS; it is separate from web ports 80 and 443.
 - VPS_SSH_USER: deploy.
 
 The workflow reads `DEPLOY_ENABLED` in a lightweight production environment
@@ -294,8 +383,9 @@ read-only token. Do not add secrets to repository-level workflow permissions.
 
 The deploy script pulls both new images and confirms the previous tagged images
 are available before changing IMAGE_TAG. It then starts both services, waits
-for Compose health checks, and checks /health and /api/ready through Nginx. If
-startup or HTTP checks fail, it restores the previous tag and containers. It
+for Compose health checks, checks `/health` and `/api/ready` on the local web
+upstream, and probes the local Nginx HTTPS virtual host. If startup or HTTP
+checks fail, it restores the previous tag and containers. It
 never deletes volumes or runs docker system prune. The bootstrap deploy has no
 previous image to restore.
 
@@ -304,8 +394,11 @@ After a deployment, verify from the VPS:
     cd /opt/apps/cinedrive-production
     sudo docker compose --env-file .env -f compose.yaml ps
     sudo docker compose --env-file .env -f compose.yaml logs --tail=100 server web
-    curl --fail http://127.0.0.1:52794/health
-    curl --fail http://127.0.0.1:52794/api/ready
+    curl --fail http://127.0.0.1:18082/health
+    curl --fail http://127.0.0.1:18082/api/ready
+    curl --fail --resolve cine.example.com:443:127.0.0.1 https://cine.example.com/health
+    curl --fail --resolve cine.example.com:443:127.0.0.1 https://cine.example.com/api/ready
+    curl --fail https://cine.example.com/health
 
 If deploying a new migration, keep a separate database backup before pushing
 main. Rollback preserves data and restores the previous application images; it
@@ -315,4 +408,9 @@ cannot undo a migration that already changed the SQLite schema.
 
 - Docker Engine for Debian, including Trixie: https://docs.docker.com/engine/install/debian/
 - Debian Trixie Nginx package: https://packages.debian.org/trixie/nginx
+- Debian Trixie Certbot package: https://packages.debian.org/trixie/certbot
+- Debian Trixie Certbot Nginx plugin: https://packages.debian.org/trixie/python3-certbot-nginx
+- Certbot Nginx plugin documentation: https://eff-certbot.readthedocs.io/en/stable/using.html#nginx
+- Let's Encrypt HTTP-01 challenge requirements: https://letsencrypt.org/docs/challenge-types/
+- Cloudflare policy for delivering video through its CDN: https://developers.cloudflare.com/fundamentals/reference/policies-compliances/delivering-videos-with-cloudflare/
 - GitHub Actions workflows in forks: https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows

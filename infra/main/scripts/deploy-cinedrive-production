@@ -9,8 +9,8 @@ APP_NAME=cinedrive-production
 APP_DIR=/opt/apps/cinedrive-production
 ENV_FILE="$APP_DIR/.env"
 COMPOSE_FILE="$APP_DIR/compose.yaml"
-PUBLIC_HOST='<SERVER_IP>'
-PUBLIC_PORT=52794
+PUBLIC_HOST='cine.example.com'
+HTTPS_PORT=443
 IMAGE_PREFIX=production
 
 if (( EUID != 0 )); then
@@ -80,6 +80,21 @@ wait_for_http() {
     return 1
 }
 
+wait_for_origin_https() {
+    local path="$1"
+    local attempt
+    for attempt in $(seq 1 10); do
+        if curl --fail --silent --show-error --max-time 10 \
+            --resolve "$PUBLIC_HOST:$HTTPS_PORT:127.0.0.1" \
+            --output /dev/null "https://$PUBLIC_HOST$path"; then
+            return 0
+        fi
+        sleep 3
+    done
+    echo "Origin HTTPS health check failed: https://$PUBLIC_HOST$path" >&2
+    return 1
+}
+
 CHANGED=0
 on_exit() {
     local status=$?
@@ -96,8 +111,9 @@ on_exit() {
         elif set_tag "$OLD_TAG" &&
             compose "$OLD_TAG" up --detach --pull never --wait --wait-timeout 180 &&
             wait_for_http "http://127.0.0.1:18082/health" &&
-            wait_for_http "http://127.0.0.1:$PUBLIC_PORT/health" &&
-            wait_for_http "http://127.0.0.1:$PUBLIC_PORT/api/ready"; then
+            wait_for_http "http://127.0.0.1:18082/api/ready" &&
+            wait_for_origin_https "/health" &&
+            wait_for_origin_https "/api/ready"; then
             echo "Previous images restored: $OLD_TAG" >&2
         else
             echo "AUTOMATIC ROLLBACK FAILED: manual recovery is required." >&2
@@ -131,8 +147,9 @@ set_tag "$NEW_TAG"
 compose "$NEW_TAG" up --detach --pull never --wait --wait-timeout 180
 
 wait_for_http "http://127.0.0.1:18082/health"
-wait_for_http "http://127.0.0.1:$PUBLIC_PORT/health"
-wait_for_http "http://127.0.0.1:$PUBLIC_PORT/api/ready"
+wait_for_http "http://127.0.0.1:18082/api/ready"
+wait_for_origin_https "/health"
+wait_for_origin_https "/api/ready"
 
 CHANGED=0
 echo "Deployment successful: $NEW_TAG"
